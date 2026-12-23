@@ -757,12 +757,12 @@ async fn relay_join_room(
 fn relay_leave_room(state: tauri::State<AppState>) -> RelayStatusSnapshot {
     let _ = state.switch_tunnel.stop(&state.relay);
     state.trade_hub.reset();
-    state.nds_wfc.reset();
     if let Ok(mut session) = state.session.lock() {
         session.set_online_link_enabled_with_role(false, 0);
         let dns = session.nds_wifi_wfc_dns;
         session.configure_nds_wifi(NdsWifiMode::Off, 1, dns);
     }
+    state.nds_wfc.reset();
     state.relay.leave_room()
 }
 
@@ -960,13 +960,15 @@ fn configure_nds_wifi(
     let parsed_mode = NdsWifiMode::parse_str(&mode)?;
     let parsed_dns = parse_optional_wfc_dns(wfc_dns.as_deref())?;
     let peer_id = state.relay.peer_id();
-    if parsed_mode != NdsWifiMode::WfcAccessPoint {
-        state.nds_wfc.reset();
-    }
+    // Same lock order as a frame step, which could otherwise reopen flows right after the reset.
     let mut session = state
         .session
         .lock()
         .map_err(|_| "verrou session indisponible".to_string())?;
+    if parsed_mode != NdsWifiMode::WfcAccessPoint {
+        state.nds_wfc.reset();
+    }
+    state.nds_wfc.set_wfc_server(parsed_dns);
     session.configure_nds_wifi(parsed_mode, peer_id, parsed_dns);
     Ok(session.nds_wifi_telemetry())
 }

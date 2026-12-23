@@ -6,17 +6,23 @@
 //! - Traduit les paquets IPv4 UDP & TCP émis par le contrôleur Wi-Fi ARM7 de la Nintendo DS
 //!   (`nds_core::wifi`) et réinjecte les réponses IPv4 (sommes de contrôle IP/UDP/TCP recalculées)
 //!   dans le tampon circulaire RX 802.11b de la console.
+//! - N'atteint que des adresses publiques : une ROM ne peut pas viser cette machine ni le réseau
+//!   local, sauf le serveur WFC que le joueur a lui-même saisi.
 //! - Borné strictement en mémoire (max 16 flux UDP, max 16 sessions TCP, expiration 30 s).
 
 use std::collections::{HashMap, VecDeque};
-use std::io::{ErrorKind, Read, Write};
+use std::io::{self, ErrorKind, Read, Write};
 use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4, TcpStream, UdpSocket};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
+use tokio::sync::oneshot;
 
 const MAX_UDP_FLOWS: usize = 16;
 const MAX_TCP_FLOWS: usize = 16;
 const FLOW_IDLE_TIMEOUT: Duration = Duration::from_secs(30);
+const TCP_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
+const TCP_CONNECT_WINDOW: Duration = Duration::from_secs(10);
+const MAX_TCP_CONNECTS_PER_WINDOW: usize = 32;
 const MAX_INBOUND_IP_QUEUE: usize = 64;
 const MAX_TCP_SEGMENT_PAYLOAD: usize = 1360;
 
@@ -33,18 +39,25 @@ struct UdpFlow {
     last_active: Instant,
 }
 
+enum TcpLink {
+    Connecting(oneshot::Receiver<io::Result<TcpStream>>),
+    Open(TcpStream),
+}
+
 struct TcpFlow {
-    stream: TcpStream,
+    link: TcpLink,
+    initial_seq: u32,
     my_seq: u32,
     peer_seq: u32,
-    established: bool,
     fin_sent: bool,
     last_active: Instant,
 }
 
 struct GatewayInner {
+    wfc_server: Option<Ipv4Addr>,
     udp_flows: HashMap<FlowKey, UdpFlow>,
     tcp_flows: HashMap<FlowKey, TcpFlow>,
+    recent_connects: VecDeque<Instant>,
     inbound_ip: VecDeque<Vec<u8>>,
     ip_ident: u16,
     next_seq_seed: u32,
@@ -55,8 +68,10 @@ struct GatewayInner {
 impl Default for GatewayInner {
     fn default() -> Self {
         Self {
+            wfc_server: None,
             udp_flows: HashMap::new(),
             tcp_flows: HashMap::new(),
+            recent_connects: VecDeque::new(),
             inbound_ip: VecDeque::with_capacity(32),
             ip_ident: 1,
             next_seq_seed: 0x4E44_5301,
@@ -77,12 +92,21 @@ impl NdsWfcGateway {
         Self::default()
     }
 
+    /// Autorise le serveur WFC saisi par le joueur, même s'il est sur cette machine ou son réseau.
+    pub fn set_wfc_server(&self, server: Option<[u8; 4]>) {
+        let server = server.map(Ipv4Addr::from);
+        if let Ok(mut g) = self.inner.lock() {
+            if g.wfc_server != server {
+                g.wfc_server = server;
+                g.clear_flows();
+            }
+        }
+    }
+
     /// Ferme immédiatement tous les sockets NAT actifs et vide les files d'attente.
     pub fn reset(&self) {
         if let Ok(mut g) = self.inner.lock() {
-            g.udp_flows.clear();
-            g.tcp_flows.clear();
-            g.inbound_ip.clear();
+            g.clear_flows();
         }
     }
 
@@ -163,6 +187,16 @@ impl NdsWfcGateway {
 }
 
 impl GatewayInner {
+    fn clear_flows(&mut self) {
+        self.udp_flows.clear();
+        self.tcp_flows.clear();
+        self.inbound_ip.clear();
+    }
+
+    fn is_allowed_destination(&self, ip: Ipv4Addr) -> bool {
+        is_public_ipv4(ip) || self.wfc_server == Some(ip)
+    }
+
     fn next_ip_id(&mut self) -> u16 {
         let id = self.ip_ident;
         self.ip_ident = self.ip_ident.wrapping_add(1);
@@ -186,6 +220,9 @@ impl GatewayInner {
 
     fn handle_outbound_udp(&mut self, key: FlowKey, payload: &[u8], now: Instant) {
         if !self.udp_flows.contains_key(&key) {
+            if !self.is_allowed_destination(Ipv4Addr::from(key.remote_ip)) {
+                return;
+            }
             if self.udp_flows.len() >= MAX_UDP_FLOWS {
                 return;
             }
@@ -233,38 +270,47 @@ impl GatewayInner {
         }
 
         if syn {
-            if self.tcp_flows.len() >= MAX_TCP_FLOWS && !self.tcp_flows.contains_key(&key) {
+            let peer_seq = seq.wrapping_add(1);
+            if let Some(flow) = self.tcp_flows.get(&key) {
+                if flow.peer_seq == peer_seq {
+                    // SYN retransmis : la connexion en cours répondra, celle établie répète son SYN-ACK.
+                    if matches!(flow.link, TcpLink::Open(_)) {
+                        let initial_seq = flow.initial_seq;
+                        let syn_ack = self.wrap_tcp_ipv4(key, initial_seq, peer_seq, 0x12, &[]);
+                        self.push_inbound(syn_ack);
+                    }
+                    return;
+                }
+            } else if self.tcp_flows.len() >= MAX_TCP_FLOWS {
                 return;
             }
-            let target = SocketAddr::V4(SocketAddrV4::new(
-                Ipv4Addr::from(key.remote_ip),
-                key.remote_port,
-            ));
-            // Connexion sortante courte non-bloquante (timeout 250 ms max pour ne pas bloquer une frame)
-            let Ok(stream) = TcpStream::connect_timeout(&target, Duration::from_millis(250)) else {
-                let rst_pkt = self.wrap_tcp_ipv4(key, 0, seq.wrapping_add(1), 0x14, &[]);
+            let remote_ip = Ipv4Addr::from(key.remote_ip);
+            if !self.is_allowed_destination(remote_ip) {
+                let rst_pkt = self.wrap_tcp_ipv4(key, 0, peer_seq, 0x14, &[]);
                 self.push_inbound(rst_pkt);
                 return;
-            };
-            let _ = stream.set_nonblocking(true);
-            let _ = stream.set_nodelay(true);
-            let my_seq = self.next_seq_seed;
+            }
+            // Un RST libère un flux : sans limite de débit, une ROM pourrait inonder un hôte de SYN.
+            self.recent_connects
+                .retain(|t| now.duration_since(*t) < TCP_CONNECT_WINDOW);
+            if self.recent_connects.len() >= MAX_TCP_CONNECTS_PER_WINDOW {
+                return;
+            }
+            self.recent_connects.push_back(now);
+            let target = SocketAddr::V4(SocketAddrV4::new(remote_ip, key.remote_port));
+            let initial_seq = self.next_seq_seed;
             self.next_seq_seed = self.next_seq_seed.wrapping_add(0x0001_0000);
-            let peer_seq = seq.wrapping_add(1);
-
             self.tcp_flows.insert(
                 key,
                 TcpFlow {
-                    stream,
-                    my_seq: my_seq.wrapping_add(1),
+                    link: TcpLink::Connecting(spawn_connect(target)),
+                    initial_seq,
+                    my_seq: initial_seq.wrapping_add(1),
                     peer_seq,
-                    established: true,
                     fin_sent: false,
                     last_active: now,
                 },
             );
-            let syn_ack = self.wrap_tcp_ipv4(key, my_seq, peer_seq, 0x12, &[]);
-            self.push_inbound(syn_ack);
             return;
         }
 
@@ -272,23 +318,27 @@ impl GatewayInner {
         let mut remove_flow = false;
         if let Some(flow) = self.tcp_flows.get_mut(&key) {
             flow.last_active = now;
-            if !payload.is_empty() && flow.established {
-                match flow.stream.write_all(payload) {
-                    Ok(()) => {
-                        flow.peer_seq = seq.wrapping_add(payload.len() as u32);
-                        self.forwarded_out = self.forwarded_out.saturating_add(1);
-                        ack_to_send = Some((flow.my_seq, flow.peer_seq, 0x10));
-                    }
-                    Err(e) if e.kind() == ErrorKind::WouldBlock => {}
-                    Err(_) => {
-                        remove_flow = true;
-                        ack_to_send = Some((flow.my_seq, flow.peer_seq, 0x14));
+            if let TcpLink::Open(stream) = &mut flow.link {
+                if !payload.is_empty() {
+                    match stream.write_all(payload) {
+                        Ok(()) => {
+                            flow.peer_seq = seq.wrapping_add(payload.len() as u32);
+                            self.forwarded_out = self.forwarded_out.saturating_add(1);
+                            ack_to_send = Some((flow.my_seq, flow.peer_seq, 0x10));
+                        }
+                        Err(e) if e.kind() == ErrorKind::WouldBlock => {}
+                        Err(_) => {
+                            remove_flow = true;
+                            ack_to_send = Some((flow.my_seq, flow.peer_seq, 0x14));
+                        }
                     }
                 }
             }
             if fin {
                 flow.peer_seq = seq.wrapping_add(payload.len() as u32 + 1);
-                let _ = flow.stream.shutdown(std::net::Shutdown::Both);
+                if let TcpLink::Open(stream) = &flow.link {
+                    let _ = stream.shutdown(std::net::Shutdown::Both);
+                }
                 ack_to_send = Some((flow.my_seq, flow.peer_seq, 0x11));
                 remove_flow = true;
             }
@@ -327,10 +377,35 @@ impl GatewayInner {
         let mut tcp_ready: Vec<(FlowKey, u32, u32, u8, Vec<u8>)> = Vec::new();
         let mut closed_keys: Vec<FlowKey> = Vec::new();
         for (&key, flow) in &mut self.tcp_flows {
-            if !flow.established || flow.fin_sent {
+            if flow.fin_sent {
                 continue;
             }
-            match flow.stream.read(&mut buf) {
+            let stream = match &mut flow.link {
+                TcpLink::Open(stream) => stream,
+                TcpLink::Connecting(rx) => {
+                    match rx.try_recv() {
+                        Err(oneshot::error::TryRecvError::Empty) => {}
+                        Ok(Ok(stream)) => {
+                            let _ = stream.set_nodelay(true);
+                            flow.link = TcpLink::Open(stream);
+                            flow.last_active = now;
+                            tcp_ready.push((
+                                key,
+                                flow.initial_seq,
+                                flow.peer_seq,
+                                0x12,
+                                Vec::new(),
+                            ));
+                        }
+                        Ok(Err(_)) | Err(oneshot::error::TryRecvError::Closed) => {
+                            tcp_ready.push((key, 0, flow.peer_seq, 0x14, Vec::new()));
+                            closed_keys.push(key);
+                        }
+                    }
+                    continue;
+                }
+            };
+            match stream.read(&mut buf) {
                 Ok(0) => {
                     flow.fin_sent = true;
                     tcp_ready.push((key, flow.my_seq, flow.peer_seq, 0x11, Vec::new()));
@@ -418,6 +493,45 @@ impl GatewayInner {
     }
 }
 
+/// Établit la connexion hors du chemin de frame, qui ne fait que consulter le résultat.
+fn spawn_connect(target: SocketAddr) -> oneshot::Receiver<io::Result<TcpStream>> {
+    let (mut tx, rx) = oneshot::channel();
+    tauri::async_runtime::spawn(async move {
+        let connect =
+            tokio::time::timeout(TCP_CONNECT_TIMEOUT, tokio::net::TcpStream::connect(target));
+        tokio::select! {
+            // Flux abandonné (RST, expiration, changement de mode) : fermer le socket en attente.
+            () = tx.closed() => {}
+            res = connect => {
+                let stream = res
+                    .map_err(io::Error::from)
+                    .and_then(|connected| connected)
+                    .and_then(tokio::net::TcpStream::into_std);
+                let _ = tx.send(stream);
+            }
+        }
+    });
+    rx
+}
+
+/// `Ipv4Addr::is_global` n'est pas stable : exclut les plages locales, réservées et de diffusion.
+fn is_public_ipv4(ip: Ipv4Addr) -> bool {
+    let [a, b, c, _] = ip.octets();
+    let shared_cgnat = a == 100 && (64..=127).contains(&b);
+    let ietf_protocol = a == 192 && b == 0 && c == 0;
+    let benchmarking = a == 198 && (b == 18 || b == 19);
+    !(a == 0
+        || a >= 240
+        || ip.is_loopback()
+        || ip.is_private()
+        || ip.is_link_local()
+        || ip.is_multicast()
+        || ip.is_documentation()
+        || shared_cgnat
+        || ietf_protocol
+        || benchmarking)
+}
+
 fn ipv4_checksum(data: &[u8]) -> u16 {
     let mut sum = 0u32;
     for &pair in data.as_chunks::<2>().0 {
@@ -473,6 +587,7 @@ mod tests {
         });
 
         let gw = NdsWfcGateway::new();
+        gw.set_wfc_server(Some([127, 0, 0, 1]));
         let mut inner = GatewayInner::default();
         let out_pkt = inner.wrap_udp_ipv4(
             FlowKey {
@@ -485,21 +600,176 @@ mod tests {
         );
         gw.submit_outbound_ipv4(&out_pkt);
 
-        let mut received = Vec::new();
-        for _ in 0..40 {
-            let batch = gw.poll_inbound_ipv4();
-            if !batch.is_empty() {
-                received = batch;
-                break;
-            }
-            std::thread::sleep(Duration::from_millis(10));
-        }
+        let resp_ip = poll_one(&gw);
         server_thread.join().unwrap();
 
-        assert_eq!(received.len(), 1);
-        let resp_ip = &received[0];
+        assert!(gw.poll_inbound_ipv4().is_empty());
         assert_eq!(&resp_ip[12..16], &[127, 0, 0, 1]);
         assert_eq!(&resp_ip[16..20], &[10, 64, 0, 11]);
         assert_eq!(&resp_ip[28..], b"WFC:PING");
+    }
+
+    const DS_IP: [u8; 4] = [10, 64, 0, 11];
+    const DS_PORT: u16 = 55123;
+
+    /// Paquet TCP émis par la console vers `server:port`.
+    fn ds_tcp(server: [u8; 4], port: u16, seq: u32, ack: u32, flags: u8, data: &[u8]) -> Vec<u8> {
+        let key = FlowKey {
+            ds_ip: server,
+            ds_port: port,
+            remote_ip: DS_IP,
+            remote_port: DS_PORT,
+        };
+        GatewayInner::default().wrap_tcp_ipv4(key, seq, ack, flags, data)
+    }
+
+    /// Rend un seul paquet et laisse les suivants en file : un ACK et une réponse arrivent souvent ensemble.
+    fn poll_one(gw: &NdsWfcGateway) -> Vec<u8> {
+        for _ in 0..600 {
+            {
+                let mut inner = gw.inner.lock().unwrap();
+                inner.poll_sockets(Instant::now());
+                if let Some(pkt) = inner.inbound_ip.pop_front() {
+                    return pkt;
+                }
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        panic!("aucun paquet entrant");
+    }
+
+    fn tcp_seq(pkt: &[u8]) -> u32 {
+        u32::from_be_bytes([pkt[24], pkt[25], pkt[26], pkt[27]])
+    }
+
+    #[test]
+    fn rom_cannot_reach_local_services() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let tcp_port = listener.local_addr().unwrap().port();
+        let udp_server = UdpSocket::bind("127.0.0.1:0").unwrap();
+        udp_server.set_nonblocking(true).unwrap();
+        let udp_port = udp_server.local_addr().unwrap().port();
+
+        let gw = NdsWfcGateway::new();
+        gw.set_wfc_server(Some([192, 168, 1, 50]));
+        gw.submit_outbound_ipv4(&ds_tcp([127, 0, 0, 1], tcp_port, 100, 0, 0x02, &[]));
+        let udp = GatewayInner::default().wrap_udp_ipv4(
+            FlowKey {
+                ds_ip: [127, 0, 0, 1],
+                ds_port: udp_port,
+                remote_ip: DS_IP,
+                remote_port: DS_PORT,
+            },
+            b"PING",
+        );
+        gw.submit_outbound_ipv4(&udp);
+
+        let refused = gw.poll_inbound_ipv4();
+        assert_eq!(refused.len(), 1);
+        assert_eq!(refused[0][33], 0x14);
+        let inner = gw.inner.lock().unwrap();
+        assert!(inner.tcp_flows.is_empty() && inner.udp_flows.is_empty());
+        drop(inner);
+        std::thread::sleep(Duration::from_millis(50));
+        assert!(listener.accept().is_err());
+        assert!(udp_server.recv(&mut [0u8; 16]).is_err());
+    }
+
+    #[test]
+    fn only_public_ipv4_ranges_are_reachable_by_default() {
+        for ip in [
+            "0.0.0.0",
+            "10.13.13.1",
+            "100.64.0.1",
+            "127.0.0.1",
+            "169.254.169.254",
+            "172.16.0.1",
+            "192.0.0.1",
+            "192.168.1.1",
+            "198.18.0.1",
+            "224.0.0.1",
+            "255.255.255.255",
+        ] {
+            assert!(!is_public_ipv4(ip.parse().unwrap()), "{ip}");
+        }
+        for ip in ["1.1.1.1", "100.128.0.1", "167.235.229.36", "172.32.0.1"] {
+            assert!(is_public_ipv4(ip.parse().unwrap()), "{ip}");
+        }
+    }
+
+    #[test]
+    fn tcp_connects_off_the_frame_path_and_survives_syn_retransmits() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = std::thread::spawn(move || {
+            let (mut sock, _) = listener.accept().unwrap();
+            let mut buf = [0u8; 4];
+            sock.read_exact(&mut buf).unwrap();
+            sock.write_all(b"PONG").unwrap();
+            buf
+        });
+
+        let ip = [127, 0, 0, 1];
+        let gw = NdsWfcGateway::new();
+        gw.set_wfc_server(Some(ip));
+        let syn = ds_tcp(ip, port, 100, 0, 0x02, &[]);
+        gw.submit_outbound_ipv4(&syn);
+        gw.submit_outbound_ipv4(&syn);
+        {
+            // La trame rend la main avant la fin de la connexion, et le SYN répété n'en ouvre pas d'autre.
+            let inner = gw.inner.lock().unwrap();
+            assert_eq!(inner.tcp_flows.len(), 1);
+            assert!(inner
+                .tcp_flows
+                .values()
+                .all(|f| matches!(f.link, TcpLink::Connecting(_))));
+            assert!(inner.inbound_ip.is_empty());
+        }
+
+        let syn_ack = poll_one(&gw);
+        assert_eq!(syn_ack[33], 0x12);
+        gw.submit_outbound_ipv4(&syn);
+        let repeated = poll_one(&gw);
+        assert_eq!(repeated[33], 0x12);
+        assert_eq!(tcp_seq(&repeated), tcp_seq(&syn_ack));
+
+        let ack = tcp_seq(&syn_ack).wrapping_add(1);
+        gw.submit_outbound_ipv4(&ds_tcp(ip, port, 101, ack, 0x18, b"PING"));
+        assert_eq!(poll_one(&gw)[33], 0x10);
+        let reply = poll_one(&gw);
+        assert_eq!(&reply[40..], b"PONG");
+        assert_eq!(tcp_seq(&reply), ack);
+        assert_eq!(&server.join().unwrap(), b"PING");
+    }
+
+    #[test]
+    fn refused_connection_resets_the_console() {
+        // Port réservé mais jamais écouté : libéré, un autre processus pourrait le reprendre.
+        let reserved = tokio::net::TcpSocket::new_v4().unwrap();
+        reserved.bind("127.0.0.1:0".parse().unwrap()).unwrap();
+        let port = reserved.local_addr().unwrap().port();
+        let ip = [127, 0, 0, 1];
+        let gw = NdsWfcGateway::new();
+        gw.set_wfc_server(Some(ip));
+        gw.submit_outbound_ipv4(&ds_tcp(ip, port, 100, 0, 0x02, &[]));
+        assert_eq!(poll_one(&gw)[33], 0x14);
+        assert!(gw.inner.lock().unwrap().tcp_flows.is_empty());
+    }
+
+    #[test]
+    fn syn_rst_loops_are_rate_limited() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let ip = [127, 0, 0, 1];
+        let gw = NdsWfcGateway::new();
+        gw.set_wfc_server(Some(ip));
+        for seq in 0..MAX_TCP_CONNECTS_PER_WINDOW as u32 {
+            gw.submit_outbound_ipv4(&ds_tcp(ip, port, seq, 0, 0x02, &[]));
+            assert_eq!(gw.inner.lock().unwrap().tcp_flows.len(), 1);
+            gw.submit_outbound_ipv4(&ds_tcp(ip, port, seq, 0, 0x04, &[]));
+        }
+        gw.submit_outbound_ipv4(&ds_tcp(ip, port, 9999, 0, 0x02, &[]));
+        assert!(gw.inner.lock().unwrap().tcp_flows.is_empty());
     }
 }
