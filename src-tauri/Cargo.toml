@@ -18,6 +18,7 @@ zaimule-core = { path = "../crates/zaimule-core" }
 zaimule-emu = { path = "../crates/zaimule-emu" }
 base64 = "0.23.1"
 futures-util = "0.3"
+keyring = "4.2"
 reqwest = { version = "0.13.5", default-features = false, features = ["rustls-no-provider", "json", "system-proxy"] }
 rustls = { version = "0.23.46", default-features = false, features = ["ring", "std"] }
 serde = { version = "1.0", features = ["derive"] }

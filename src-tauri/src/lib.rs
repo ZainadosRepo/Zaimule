@@ -1,6 +1,7 @@
 mod metadata_fetcher;
 mod nds_wfc;
 mod relay_client;
+mod relay_key_store;
 mod switch_tunnel;
 mod trade_hub;
 mod update;
@@ -274,9 +275,51 @@ fn persist_library_best_effort(app: &AppHandle, session: &EmulatorSession) {
 
 fn persist_settings_best_effort(app: &AppHandle, session: &mut EmulatorSession) {
     session.sync_runtime_to_settings();
-    if let Ok(path) = settings_path(app) {
-        if let Ok(val) = serde_json::to_value(&session.settings) {
-            let _ = save_json_atomic(&path, &val);
+    let _ = write_settings(app, session);
+}
+
+/// The relay key only goes to disk when the OS credential store could not take it.
+fn settings_json(session: &EmulatorSession) -> Result<Value, String> {
+    let mut value = serde_json::to_value(&session.settings).map_err(|e| e.to_string())?;
+    if !session.relay_key_in_keychain {
+        if let Some(key) = &session.settings.relay_access_key {
+            value["relayAccessKey"] = Value::from(key.as_str());
+        }
+    }
+    Ok(value)
+}
+
+fn write_settings(app: &AppHandle, session: &EmulatorSession) -> Result<(), String> {
+    save_json_atomic(&settings_path(app)?, &settings_json(session)?)
+}
+
+/// Keeps the relay key in the OS credential store. A key still in `settings.json` moves there, and only
+/// leaves the file once it reads back.
+fn sync_relay_key(app: &AppHandle, session: &mut EmulatorSession) {
+    if session.relay_key_in_keychain {
+        return;
+    }
+    let service = &app.config().identifier;
+    if let Some(key) = session.settings.relay_access_key.clone() {
+        match relay_key_store::store(service, &key) {
+            Ok(()) => {
+                session.relay_key_in_keychain = true;
+                persist_settings_best_effort(app, session);
+            }
+            Err(e) => {
+                session.warning = Some(format!(
+                    "La clé du relais reste en clair dans settings.json : {e}"
+                ));
+            }
+        }
+    } else if session.settings.relay_url.is_some() {
+        // Skipped without a relay: macOS may prompt the player before giving access.
+        match relay_key_store::load(service) {
+            Ok(key) => {
+                session.relay_key_in_keychain = key.is_some();
+                session.settings.relay_access_key = key;
+            }
+            Err(e) => session.warning = Some(e),
         }
     }
 }
@@ -326,11 +369,14 @@ fn import_pack_with_backup(
     let backup = root
         .join("backups")
         .join(format!("pack-import-{}", now_unix_ms()));
-    let mut files = vec![settings_path(app)?, sram_path(app, &target)?];
+    let mut files = vec![sram_path(app, &target)?];
     for slot in 1..=9u8 {
         files.push(state_slot_path(app, &target, slot)?);
     }
+    // Serialized rather than copied: the file holds the relay key when there is no credential store.
+    let settings = serde_json::to_value(&session.settings).map_err(|e| e.to_string())?;
     backup_files(&root, &files, &backup)
+        .and_then(|()| save_json_atomic(&backup.join("settings.json"), &settings))
         .map_err(|e| format!("import annulé, sauvegarde préalable impossible : {e}"))?;
 
     session.import_portable_pack(bytes)?;
@@ -629,14 +675,24 @@ fn configure_relay_server(
         .session
         .lock()
         .map_err(|_| "verrou session indisponible".to_string())?;
-    let snap = session.set_relay_config(
-        relay_url,
-        access_key,
-        clear_access_key.unwrap_or(false),
-        player_name,
-    )?;
-    persist_settings_best_effort(&app, &mut session);
-    Ok(snap)
+    let clear_key = clear_access_key.unwrap_or(false);
+    let new_key = access_key.as_deref().is_some_and(|k| !k.trim().is_empty());
+    session.set_relay_config(relay_url, access_key, clear_key, player_name)?;
+
+    let mut cleared = Ok(());
+    if clear_key {
+        cleared = relay_key_store::clear(&app.config().identifier);
+        session.relay_key_in_keychain = false;
+    } else {
+        if new_key {
+            session.relay_key_in_keychain = false;
+        }
+        sync_relay_key(&app, &mut session);
+    }
+    session.sync_runtime_to_settings();
+    // Not best effort: a stale key left in the file would replace the new one at the next start.
+    write_settings(&app, &session)?;
+    cleared.map(|()| session.bootstrap_snapshot())
 }
 
 #[tauri::command]
@@ -1694,16 +1750,13 @@ fn save_settings(
             if parsed.relay_url.is_none() {
                 parsed.relay_url = session.settings.relay_url.clone();
             }
-            if parsed.relay_access_key.is_none() {
-                parsed.relay_access_key = session.settings.relay_access_key.clone();
-            }
+            // The key only changes through configure_relay_server, which also updates the OS store.
+            parsed.relay_access_key = session.settings.relay_access_key.clone();
             if parsed.relay_player_name.is_none() {
                 parsed.relay_player_name = session.settings.relay_player_name.clone();
             }
             session.apply_loaded_settings(parsed);
-            if let Ok(merged) = serde_json::to_value(&session.settings) {
-                return save_json_atomic(&settings_path(&app)?, &merged);
-            }
+            return write_settings(&app, &session);
         }
     }
     save_json_atomic(&settings_path(&app)?, &settings)
@@ -2922,6 +2975,8 @@ pub fn run() {
 
                 let active_id = guard.active_game_id.clone();
                 preload_disk_assets_for_game(&handle, &mut guard, &active_id);
+                // Last, because restoring the library clears the warning this may raise.
+                sync_relay_key(&handle, &mut guard);
 
                 if guard.settings.auto_rescan_rom_dirs_on_startup
                     && !guard.settings.rom_directories.is_empty()
@@ -3063,4 +3118,24 @@ pub fn run() {
         ])
         .run(tauri::generate_context!())
         .expect("error while running Zaimule application");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn relay_key_reaches_disk_only_without_a_credential_store() {
+        let mut session = EmulatorSession::new_clean();
+        session.settings.relay_access_key = Some("0123456789abcdef".into());
+
+        session.relay_key_in_keychain = true;
+        assert_eq!(settings_json(&session).unwrap().get("relayAccessKey"), None);
+
+        session.relay_key_in_keychain = false;
+        assert_eq!(
+            settings_json(&session).unwrap()["relayAccessKey"],
+            "0123456789abcdef"
+        );
+    }
 }

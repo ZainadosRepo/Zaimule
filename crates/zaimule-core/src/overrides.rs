@@ -91,7 +91,8 @@ pub struct GlobalSettings {
     pub cloud_sync_dir: Option<String>,
     #[serde(default)]
     pub relay_url: Option<String>,
-    #[serde(default)]
+    /// Read from older `settings.json` files but never serialized: it belongs in the OS credential store.
+    #[serde(default, skip_serializing)]
     pub relay_access_key: Option<String>,
     #[serde(default)]
     pub relay_player_name: Option<String>,
@@ -221,6 +222,18 @@ pub fn resolve_effective_config(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn relay_access_key_is_read_but_never_serialized() {
+        let legacy = serde_json::json!({ "relayAccessKey": "0123456789abcdef" });
+        let settings: GlobalSettings = serde_json::from_value(legacy).unwrap();
+        assert_eq!(
+            settings.relay_access_key.as_deref(),
+            Some("0123456789abcdef")
+        );
+        let saved = serde_json::to_string(&settings).unwrap();
+        assert!(!saved.contains("0123456789abcdef"));
+    }
 
     #[test]
     fn game_override_takes_precedence_over_global_and_console_defaults() {

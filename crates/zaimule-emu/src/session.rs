@@ -462,6 +462,8 @@ pub struct EmulatorSession {
     pub nds_wifi_mode: NdsWifiMode,
     pub nds_wifi_peer_id: u8,
     pub nds_wifi_wfc_dns: Option<[u8; 4]>,
+    /// Whether `settings.relay_access_key` is safe in the OS credential store.
+    pub relay_key_in_keychain: bool,
     online_nds_wifi_rx_queue: VecDeque<NdsWifiPacket>,
     online_nds_wifi_tx_queue: VecDeque<NdsWifiPacket>,
     nds_wfc_external_ip_rx: VecDeque<Vec<u8>>,
@@ -552,6 +554,7 @@ impl EmulatorSession {
             nds_wifi_mode: NdsWifiMode::Off,
             nds_wifi_peer_id: 1,
             nds_wifi_wfc_dns: None,
+            relay_key_in_keychain: false,
             online_nds_wifi_rx_queue: VecDeque::with_capacity(32),
             online_nds_wifi_tx_queue: VecDeque::with_capacity(32),
             nds_wfc_external_ip_rx: VecDeque::with_capacity(32),
