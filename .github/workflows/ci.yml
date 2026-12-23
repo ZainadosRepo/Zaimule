@@ -45,6 +45,9 @@ jobs:
     # The release ships a universal macOS app: build the same bundle here, without signing or publishing.
     runs-on: macos-26-intel
     timeout-minutes: 60
+    env:
+      # Two architectures with debug symbols are heavy for a standard runner, and nothing here reads them.
+      CARGO_PROFILE_DEV_DEBUG: "0"
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
       - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master, 2026-12-10
