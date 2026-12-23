@@ -1113,7 +1113,15 @@ mod tests {
             sio_sc: 0x81,
         };
         assert!(node_a.send_frame_packet(pkt));
-        let received = node_b.poll_incoming_packet().unwrap();
+        // macOS delivers loopback datagrams a moment after the send returns.
+        let received = (0..200)
+            .find_map(|_| {
+                node_b.poll_incoming_packet().or_else(|| {
+                    std::thread::sleep(std::time::Duration::from_millis(10));
+                    None
+                })
+            })
+            .unwrap();
         assert_eq!(received, pkt);
     }
 
