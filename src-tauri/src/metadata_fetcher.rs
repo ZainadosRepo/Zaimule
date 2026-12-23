@@ -17,6 +17,7 @@ use zaimule_core::metadata::{
 const HTTP_TIMEOUT_SECS: u64 = 12;
 const DAT_CACHE_TTL_SECS: u64 = 7 * 24 * 3600; // 7 days
 const MAX_COVER_BYTES: usize = 8 * 1024 * 1024; // 8 MiB
+const MAX_DAT_BYTES: usize = 16 * 1024 * 1024; // 16 MiB (largest DAT today: 2.3 MB)
 
 /// Cached parsed Libretro indexes for a single console platform.
 #[derive(Default)]
@@ -67,6 +68,34 @@ fn cache_file_is_fresh(path: &Path) -> bool {
         .unwrap_or(false)
 }
 
+/// Reads a response body up to `max_bytes`. The cap is enforced while streaming because a chunked
+/// response carries no `Content-Length`.
+async fn read_body_capped(mut resp: reqwest::Response, max_bytes: usize) -> Option<Vec<u8>> {
+    if resp
+        .content_length()
+        .is_some_and(|len| len > max_bytes as u64)
+    {
+        return None;
+    }
+    let mut body = Vec::new();
+    while let Some(chunk) = resp.chunk().await.ok()? {
+        if body.len() + chunk.len() > max_bytes {
+            return None;
+        }
+        body.extend_from_slice(&chunk);
+    }
+    Some(body)
+}
+
+async fn download_text(client: &reqwest::Client, url: &str) -> Option<String> {
+    let resp = client.get(url).send().await.ok()?;
+    if !resp.status().is_success() {
+        return None;
+    }
+    let body = read_body_capped(resp, MAX_DAT_BYTES).await?;
+    (!body.is_empty()).then(|| String::from_utf8_lossy(&body).into_owned())
+}
+
 async fn fetch_text_cached(
     client: &reqwest::Client,
     url: &str,
@@ -78,15 +107,10 @@ async fn fetch_text_cached(
         }
     }
 
-    let resp = client.get(url).send().await.ok()?;
-    if !resp.status().is_success() {
+    let Some(text) = download_text(client, url).await else {
         // Fallback to stale cache if server is unreachable / rate-limited.
         return fs::read_to_string(cache_path).ok();
-    }
-    let text = resp.text().await.ok()?;
-    if text.is_empty() {
-        return None;
-    }
+    };
     if let Some(parent) = cache_path.parent() {
         let _ = fs::create_dir_all(parent);
     }
@@ -168,16 +192,11 @@ async fn download_first_valid_cover(
         if !resp.status().is_success() {
             continue;
         }
-        if let Some(len) = resp.content_length() {
-            if len as usize > MAX_COVER_BYTES {
-                continue;
-            }
-        }
-        let Ok(bytes) = resp.bytes().await else {
+        let Some(bytes) = read_body_capped(resp, MAX_COVER_BYTES).await else {
             continue;
         };
         if let Some((ext, mime)) = detect_image_format(&bytes) {
-            return Some((bytes.to_vec(), ext, mime));
+            return Some((bytes, ext, mime));
         }
     }
     None
@@ -455,6 +474,75 @@ mod tests {
 
         remove_cached_cover_files(&covers, "rom-1234abcd");
         assert!(!covers.join("rom-1234abcd.jpg").exists());
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    /// Serves one HTTP response without `Content-Length`, as an HTTP/1.1 chunked body.
+    fn serve_chunked_once(body: Vec<u8>) -> String {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/file", listener.local_addr().unwrap());
+        std::thread::spawn(move || {
+            let (mut sock, _) = listener.accept().unwrap();
+            let _ = sock.read(&mut [0u8; 1024]);
+            let _ = sock.write_all(b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n");
+            for part in body.chunks(1024) {
+                // The client hangs up once the cap is reached.
+                if write!(sock, "{:x}\r\n", part.len()).is_err()
+                    || sock.write_all(part).is_err()
+                    || sock.write_all(b"\r\n").is_err()
+                {
+                    return;
+                }
+            }
+            let _ = sock.write_all(b"0\r\n\r\n");
+        });
+        url
+    }
+
+    #[tokio::test]
+    async fn chunked_bodies_cannot_exceed_the_cap() {
+        let client = build_http_client().unwrap();
+
+        let url = serve_chunked_once(vec![b'a'; 4096]);
+        let resp = client.get(&url).send().await.unwrap();
+        assert_eq!(resp.content_length(), None);
+        assert_eq!(read_body_capped(resp, 4095).await, None);
+
+        let url = serve_chunked_once(vec![b'a'; 4096]);
+        let resp = client.get(&url).send().await.unwrap();
+        assert_eq!(read_body_capped(resp, 4096).await.unwrap().len(), 4096);
+    }
+
+    #[tokio::test]
+    async fn rejected_dat_download_keeps_the_stale_cache() {
+        let root =
+            std::env::temp_dir().join(format!("zaimule-dat-cap-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+        let cache = root.join("genre.dat");
+        fs::write(&cache, "stale").unwrap();
+        let expired = SystemTime::now() - Duration::from_secs(DAT_CACHE_TTL_SECS + 60);
+        fs::File::options()
+            .write(true)
+            .open(&cache)
+            .unwrap()
+            .set_modified(expired)
+            .unwrap();
+
+        let client = build_http_client().unwrap();
+        let url = serve_chunked_once(vec![b'a'; MAX_DAT_BYTES + 1]);
+        assert_eq!(
+            fetch_text_cached(&client, &url, &cache).await.as_deref(),
+            Some("stale")
+        );
+        let url = serve_chunked_once(b"fresh".to_vec());
+        assert_eq!(
+            fetch_text_cached(&client, &url, &cache).await.as_deref(),
+            Some("fresh")
+        );
+        assert_eq!(fs::read_to_string(&cache).unwrap(), "fresh");
 
         let _ = fs::remove_dir_all(&root);
     }
