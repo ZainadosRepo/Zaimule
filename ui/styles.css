@@ -592,6 +592,7 @@ body {
 
 .search-box:focus-within {
   border-color: var(--accent-primary);
+  outline: var(--focus-ring);
 }
 
 .search-input {
@@ -1371,7 +1372,6 @@ canvas.game-canvas {
 
 .field-inline:focus {
   border-color: var(--accent-primary);
-  outline: none;
 }
 
 .page-grid {
