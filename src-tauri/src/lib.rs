@@ -7,6 +7,7 @@ mod trade_hub;
 mod update;
 
 use core::sync::atomic::{AtomicU64, Ordering};
+use metadata_fetcher::CoverFile;
 use nds_wfc::NdsWfcGateway;
 use relay_client::{RelayClient, RelayCreateParams, RelayJoinParams, RelayStatusSnapshot};
 use serde::{Deserialize, Serialize};
@@ -183,7 +184,7 @@ struct BiosImportResponse {
 #[serde(rename_all = "camelCase")]
 struct CoverUpdateResponse {
     game_id: String,
-    cover_data_url: String,
+    cover: Option<CoverFile>,
     bootstrap: StationBootstrap,
 }
 
@@ -193,7 +194,7 @@ struct MetadataEnrichResponse {
     processed_count: usize,
     covers_found: usize,
     metadata_found: usize,
-    covers: HashMap<String, String>,
+    covers: HashMap<String, CoverFile>,
     bootstrap: StationBootstrap,
 }
 
@@ -2149,7 +2150,7 @@ fn update_game_metadata(
 async fn load_library_covers(
     app: AppHandle,
     state: tauri::State<'_, AppState>,
-) -> Result<HashMap<String, String>, String> {
+) -> Result<HashMap<String, CoverFile>, String> {
     let catalog = {
         let session = state
             .session
@@ -2196,8 +2197,8 @@ async fn pick_game_cover(
     let cdir = covers_dir(&app)?;
     let session_arc = Arc::clone(&state.session);
     tauri::async_runtime::spawn_blocking(move || -> Result<CoverUpdateResponse, String> {
-        let (filename, data_url) =
-            metadata_fetcher::import_custom_cover_file(&cdir, &game_id, &src_path)?;
+        let filename = metadata_fetcher::import_custom_cover_file(&cdir, &game_id, &src_path)?;
+        let cover = metadata_fetcher::find_cover_file(&cdir, &filename);
         let mut session = session_arc
             .lock()
             .map_err(|_| "verrou session indisponible".to_string())?;
@@ -2205,7 +2206,7 @@ async fn pick_game_cover(
         persist_library_best_effort(&app, &session);
         Ok(CoverUpdateResponse {
             game_id,
-            cover_data_url: data_url,
+            cover,
             bootstrap,
         })
     })
@@ -2242,7 +2243,7 @@ async fn apply_enrichment_outcomes(
     let processed_count = outcomes.len();
     let mut covers_found = 0usize;
     let mut metadata_found = 0usize;
-    let mut covers: HashMap<String, String> = HashMap::new();
+    let mut covers = HashMap::new();
 
     let mut session = session_arc
         .lock()
@@ -2260,8 +2261,8 @@ async fn apply_enrichment_outcomes(
             if let Some(fname) = item.cover_filename {
                 let _ = session.set_game_cover_path(&item.game_id, Some(fname));
             }
-            if let Some(data_url) = item.cover_data_url {
-                covers.insert(item.game_id.clone(), data_url);
+            if let Some(cover) = item.cover {
+                covers.insert(item.game_id.clone(), cover);
             }
         }
     }

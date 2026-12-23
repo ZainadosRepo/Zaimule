@@ -1408,8 +1408,8 @@ function renderCatalogGrid() {
       ? `<span class="core-tag mono core-external">${resolveTargetEngineForGame(game) === "fritchii" ? "FRITCHII" : "TORZU"}</span>`
       : "";
     const regionLabel = String(game.region || "").split("(")[0].trim();
-    const coverDataUrl = state.coverCache.get(game.id) || "";
-    const hasArtwork = Boolean(coverDataUrl);
+    const coverUrl = state.coverCache.get(game.id) || "";
+    const hasArtwork = Boolean(coverUrl);
     const subtitle = formatGameSubtitle(game, consoleKey === "SWITCH2" ? "Switch 2" : consoleKey);
     const gameCols = Array.isArray(game.collections) ? game.collections : [];
     const tagsHtml =
@@ -1430,7 +1430,7 @@ function renderCatalogGrid() {
     card.innerHTML = `
       <div class="game-jacket-stage">
         <div class="game-cover${hasArtwork ? " has-artwork" : ""}" style="--cover-bg: ${spec.bg};">
-          ${hasArtwork ? `<img class="cover-art-img" src="${coverDataUrl}" alt="" loading="lazy" />` : ""}
+          ${hasArtwork ? `<img class="cover-art-img" src="${coverUrl}" alt="" loading="lazy" />` : ""}
           <button class="game-fav-btn${game.favorite ? " active" : ""}" type="button" title="${game.favorite ? "Retirer des favoris" : "Ajouter aux favoris"}" aria-label="${game.favorite ? "Retirer" : "Ajouter"} ${escapeHtml(game.title)} ${game.favorite ? "des" : "aux"} favoris">${game.favorite ? "★" : "☆"}</button>
           <button class="game-remove-btn" type="button" title="Retirer de la bibliothèque" aria-label="Retirer ${escapeHtml(game.title)}">✕</button>
           ${
@@ -1558,7 +1558,7 @@ function renderInspector() {
     const consoleKey = String(g.console || "").toUpperCase();
     const isSwitch = isSwitchGame(g);
     const targetEngine = resolveTargetEngineForGame(g);
-    const coverDataUrl = state.coverCache.get(g.id) || "";
+    const coverUrl = state.coverCache.get(g.id) || "";
 
     setText("insp-title", g.title);
     setText("insp-console", consoleKey === "SWITCH2" ? "SWITCH 2" : consoleKey);
@@ -1567,14 +1567,14 @@ function renderInspector() {
     setText("active-emu-game", g.title);
 
     if (coverPreviewEl) {
-      if (coverDataUrl) {
-        coverPreviewEl.innerHTML = `<img src="${coverDataUrl}" alt="Jaquette de ${escapeHtml(g.title)}" />`;
+      if (coverUrl) {
+        coverPreviewEl.innerHTML = `<img src="${coverUrl}" alt="Jaquette de ${escapeHtml(g.title)}" />`;
       } else {
         coverPreviewEl.innerHTML = `<div class="inspector-cover-placeholder mono">Aucune jaquette · cliquez sur Auto ou Image…</div>`;
       }
     }
     if (clearCoverBtn) {
-      clearCoverBtn.style.display = coverDataUrl || g.coverPath ? "inline-flex" : "none";
+      clearCoverBtn.style.display = coverUrl || g.coverPath ? "inline-flex" : "none";
     }
 
     setText("insp-meta-year", g.metadataReleaseYear || "—");
@@ -3106,6 +3106,15 @@ function renderNetplayAndCores() {
   }
 }
 
+// Covers are served from disk by the asset protocol. Replacing one can keep its file name, so the
+// version keeps the webview from showing the previous image.
+function rememberCover(gameId, cover) {
+  const url = `${window.__TAURI__.core.convertFileSrc(cover.path)}?v=${cover.version}`;
+  if (state.coverCache.get(gameId) === url) return false;
+  state.coverCache.set(gameId, url);
+  return true;
+}
+
 let coversLoadInFlight = false;
 let lastLoadedCoversSig = "";
 
@@ -3127,11 +3136,8 @@ async function loadMissingCoversInBackground() {
     const map = await invokeBackend("load_library_covers", {}, { silent: true });
     if (map && typeof map === "object") {
       let changed = false;
-      for (const [gid, dataUrl] of Object.entries(map)) {
-        if (typeof dataUrl === "string" && dataUrl && state.coverCache.get(gid) !== dataUrl) {
-          state.coverCache.set(gid, dataUrl);
-          changed = true;
-        }
+      for (const [gid, cover] of Object.entries(map)) {
+        changed = rememberCover(gid, cover) || changed;
       }
       lastLoadedCoversSig = sig;
       if (changed) {
@@ -3165,10 +3171,8 @@ async function handleEnrichAllLibrary(forceCoverRefresh = false, triggerBtn = nu
     });
     if (res) {
       if (res.covers && typeof res.covers === "object") {
-        for (const [gid, dataUrl] of Object.entries(res.covers)) {
-          if (typeof dataUrl === "string" && dataUrl) {
-            state.coverCache.set(gid, dataUrl);
-          }
+        for (const [gid, cover] of Object.entries(res.covers)) {
+          rememberCover(gid, cover);
         }
       }
       if (res.bootstrap) applyBootstrap(res.bootstrap);
@@ -3204,10 +3208,8 @@ async function handleEnrichSingleGame(gameId, triggerBtn = null) {
     });
     if (res) {
       if (res.covers && typeof res.covers === "object") {
-        for (const [gid, dataUrl] of Object.entries(res.covers)) {
-          if (typeof dataUrl === "string" && dataUrl) {
-            state.coverCache.set(gid, dataUrl);
-          }
+        for (const [gid, cover] of Object.entries(res.covers)) {
+          rememberCover(gid, cover);
         }
       }
       if (res.bootstrap) applyBootstrap(res.bootstrap);
@@ -4476,8 +4478,8 @@ function bindEvents() {
     }
     const res = await invokeBackend("pick_game_cover", { gameId: g.id });
     if (res) {
-      if (res.coverDataUrl) {
-        state.coverCache.set(g.id, res.coverDataUrl);
+      if (res.cover) {
+        rememberCover(g.id, res.cover);
       }
       if (res.bootstrap) applyBootstrap(res.bootstrap);
       showToast("Jaquette personnalisée enregistrée.", "ok");

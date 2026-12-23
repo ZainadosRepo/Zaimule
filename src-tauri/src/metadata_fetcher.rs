@@ -2,11 +2,11 @@
 //! Fetches official Libretro No-Intro DATs, Libretro Thumbnails, GameTDB DS covers,
 //! and Switch icons directly from Rust (zero CORS issues, validated image magic bytes).
 
-use base64::{engine::general_purpose::STANDARD as BASE64_STD, Engine as _};
+use serde::Serialize;
 use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::time::{Duration, SystemTime};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use zaimule_core::catalog::{ConsoleKind, GameEntry};
 use zaimule_core::metadata::{
     candidate_libretro_names, detect_image_format, gametdb_nds_cover_urls, libretro_boxart_urls,
@@ -29,13 +29,21 @@ pub struct ConsoleDatBundle {
     pub publishers: HashMap<String, String>,
 }
 
+/// A cached cover on disk, shown through the asset protocol. `version` changes whenever the file does.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CoverFile {
+    pub path: PathBuf,
+    pub version: u64,
+}
+
 /// Outcome for enriching a single `GameEntry`.
 #[derive(Debug, Clone, Default)]
 pub struct SingleEnrichOutcome {
     pub game_id: String,
     pub metadata_update: Option<GameMetadataUpdate>,
     pub cover_filename: Option<String>,
-    pub cover_data_url: Option<String>,
+    pub cover: Option<CoverFile>,
     pub cover_found: bool,
     pub metadata_found: bool,
     pub note: Option<String>,
@@ -213,13 +221,9 @@ pub fn remove_cached_cover_files(covers_dir: &Path, game_id: &str) {
     }
 }
 
-/// Persists validated cover bytes atomically inside `covers_dir` and returns `(filename, data_url)`.
-pub fn save_cover_bytes(
-    covers_dir: &Path,
-    game_id: &str,
-    bytes: &[u8],
-) -> Result<(String, String), String> {
-    let (ext, mime) = detect_image_format(bytes).ok_or_else(|| {
+/// Persists validated cover bytes atomically inside `covers_dir` and returns the filename.
+pub fn save_cover_bytes(covers_dir: &Path, game_id: &str, bytes: &[u8]) -> Result<String, String> {
+    let (ext, _mime) = detect_image_format(bytes).ok_or_else(|| {
         "format d'image non pris en charge (PNG, JPEG ou WebP attendu, max 8 Mo)".to_string()
     })?;
     fs::create_dir_all(covers_dir)
@@ -232,8 +236,7 @@ pub fn save_cover_bytes(
     fs::write(&tmp, bytes).map_err(|e| format!("écriture jaquette impossible : {e}"))?;
     fs::rename(&tmp, &dest).map_err(|e| format!("sauvegarde jaquette impossible : {e}"))?;
 
-    let data_url = format!("data:{mime};base64,{}", BASE64_STD.encode(bytes));
-    Ok((filename, data_url))
+    Ok(filename)
 }
 
 /// Imports a user-selected local cover image file (`.png`, `.jpg`, `.webp`) into `covers_dir`.
@@ -241,7 +244,7 @@ pub fn import_custom_cover_file(
     covers_dir: &Path,
     game_id: &str,
     source_path: &Path,
-) -> Result<(String, String), String> {
+) -> Result<String, String> {
     let meta = fs::metadata(source_path)
         .map_err(|e| format!("fichier image introuvable ({}): {e}", source_path.display()))?;
     if meta.len() as usize > MAX_COVER_BYTES {
@@ -251,27 +254,30 @@ pub fn import_custom_cover_file(
     save_cover_bytes(covers_dir, game_id, &bytes)
 }
 
-/// Reads a single cached cover file from `covers_dir` as a `data:image/...;base64,...` URI.
-pub fn read_cover_data_url(covers_dir: &Path, cover_filename: &str) -> Option<String> {
+/// Locates a cached cover inside `covers_dir`.
+pub fn find_cover_file(covers_dir: &Path, cover_filename: &str) -> Option<CoverFile> {
     // Reject any path traversal segments.
-    let fname = Path::new(cover_filename).file_name()?.to_str()?;
-    let full = covers_dir.join(fname);
-    let bytes = fs::read(&full).ok()?;
-    let (_ext, mime) = detect_image_format(&bytes)?;
-    Some(format!("data:{mime};base64,{}", BASE64_STD.encode(&bytes)))
+    let path = covers_dir.join(Path::new(cover_filename).file_name()?);
+    let meta = fs::metadata(&path).ok().filter(|m| m.is_file())?;
+    let modified = meta.modified().ok()?.duration_since(UNIX_EPOCH).ok()?;
+    Some(CoverFile {
+        path,
+        version: modified.as_millis() as u64,
+    })
 }
 
-/// Loads all cached covers referenced by the catalog as a `game_id -> data URL` map.
-pub fn load_catalog_cover_map(covers_dir: &Path, catalog: &[GameEntry]) -> HashMap<String, String> {
-    let mut out = HashMap::new();
-    for game in catalog {
-        if let Some(ref cover_name) = game.cover_path {
-            if let Some(data_url) = read_cover_data_url(covers_dir, cover_name) {
-                out.insert(game.id.clone(), data_url);
-            }
-        }
-    }
-    out
+/// Locates all cached covers referenced by the catalog, keyed by game id.
+pub fn load_catalog_cover_map(
+    covers_dir: &Path,
+    catalog: &[GameEntry],
+) -> HashMap<String, CoverFile> {
+    catalog
+        .iter()
+        .filter_map(|game| {
+            let cover = find_cover_file(covers_dir, game.cover_path.as_deref()?)?;
+            Some((game.id.clone(), cover))
+        })
+        .collect()
 }
 
 /// Enriches a single game entry using an already-loaded `ConsoleDatBundle` (or Switch URLs).
@@ -339,20 +345,15 @@ pub async fn enrich_game_with_bundle(
     }
 
     // 2. Download & cache boxart if missing or force-refreshed.
-    let already_has_valid_cover = !force_cover_refresh
-        && game
-            .cover_path
-            .as_deref()
-            .and_then(|f| read_cover_data_url(covers_dir, f))
-            .is_some();
-
-    if already_has_valid_cover {
+    if !force_cover_refresh {
         if let Some(ref f) = game.cover_path {
-            outcome.cover_filename = Some(f.clone());
-            outcome.cover_data_url = read_cover_data_url(covers_dir, f);
-            outcome.cover_found = true;
+            if let Some(cover) = find_cover_file(covers_dir, f) {
+                outcome.cover_filename = Some(f.clone());
+                outcome.cover = Some(cover);
+                outcome.cover_found = true;
+                return outcome;
+            }
         }
-        return outcome;
     }
 
     let mut candidate_urls: Vec<String> = Vec::new();
@@ -393,9 +394,9 @@ pub async fn enrich_game_with_bundle(
 
     if let Some((bytes, _ext, _mime)) = download_first_valid_cover(client, &candidate_urls).await {
         match save_cover_bytes(covers_dir, &game.id, &bytes) {
-            Ok((filename, data_url)) => {
+            Ok(filename) => {
+                outcome.cover = find_cover_file(covers_dir, &filename);
                 outcome.cover_filename = Some(filename);
-                outcome.cover_data_url = Some(data_url);
                 outcome.cover_found = true;
             }
             Err(err) => {
@@ -452,24 +453,33 @@ mod tests {
         let covers = root.join("covers");
 
         let fake_png = b"\x89PNG\r\n\x1A\n0123456789ABCDEF";
-        let (fname, data_url) = save_cover_bytes(&covers, "rom-1234abcd", fake_png).unwrap();
+        let fname = save_cover_bytes(&covers, "rom-1234abcd", fake_png).unwrap();
         assert_eq!(fname, "rom-1234abcd.png");
-        assert!(data_url.starts_with("data:image/png;base64,"));
-        assert_eq!(
-            read_cover_data_url(&covers, &fname).as_deref(),
-            Some(data_url.as_str())
+        let saved = find_cover_file(&covers, &fname).unwrap();
+        assert_eq!(saved.path, covers.join(&fname));
+
+        // Replacing a cover keeps its name but must change its version
+        let later = SystemTime::now() + Duration::from_secs(5);
+        fs::File::options()
+            .write(true)
+            .open(&saved.path)
+            .unwrap()
+            .set_modified(later)
+            .unwrap();
+        assert_ne!(
+            find_cover_file(&covers, &fname).unwrap().version,
+            saved.version
         );
 
         // Path traversal must never escape covers_dir
-        assert!(read_cover_data_url(&covers, "../secret.png").is_none());
+        fs::write(root.join("secret.png"), fake_png).unwrap();
+        assert!(find_cover_file(&covers, "../secret.png").is_none());
 
         // Replacing PNG with JPEG cleans stale .png file
         let src_jpg = root.join("custom.jpg");
         fs::write(&src_jpg, b"\xFF\xD8\xFF\xE0JFIF000000").unwrap();
-        let (jpg_name, jpg_url) =
-            import_custom_cover_file(&covers, "rom-1234abcd", &src_jpg).unwrap();
+        let jpg_name = import_custom_cover_file(&covers, "rom-1234abcd", &src_jpg).unwrap();
         assert_eq!(jpg_name, "rom-1234abcd.jpg");
-        assert!(jpg_url.starts_with("data:image/jpeg;base64,"));
         assert!(!covers.join("rom-1234abcd.png").exists());
 
         remove_cached_cover_files(&covers, "rom-1234abcd");
