@@ -4832,7 +4832,8 @@ function bindEvents() {
         clearAccessKey: false,
         playerName: null
       });
-      if (boot) applyBootstrap(boot);
+      if (!boot) return;
+      applyBootstrap(boot);
     } else {
       state.relayUrlConfigured = false;
       renderRelayMultiplayer();
@@ -4850,7 +4851,8 @@ function bindEvents() {
         clearAccessKey: true,
         playerName: null
       });
-      if (boot) applyBootstrap(boot);
+      if (!boot) return;
+      applyBootstrap(boot);
     } else {
       state.relayKeyConfigured = false;
       renderRelayMultiplayer();
