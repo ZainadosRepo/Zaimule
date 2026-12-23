@@ -11,7 +11,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::fs;
 use std::io::ErrorKind;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 const MAX_JSON_BYTES: usize = 16 << 20; // 16 MiB
 const MAX_SRAM_BYTES: usize = 16 << 20; // 16 MiB
@@ -214,6 +214,22 @@ pub fn save_sram_with_rotation(path: &Path, sram_bytes: &[u8]) -> Result<(), Str
     }
 
     fs::rename(&tmp, path).map_err(|e| format!("{}: {e}", path.display()))
+}
+
+/// Copies the existing `files` into `dest`, keeping their layout relative to `root` so that they can be
+/// copied straight back.
+pub fn backup_files(root: &Path, files: &[PathBuf], dest: &Path) -> Result<(), String> {
+    for src in files.iter().filter(|p| p.is_file()) {
+        let rel = src
+            .strip_prefix(root)
+            .map_err(|e| format!("{}: {e}", src.display()))?;
+        let target = dest.join(rel);
+        if let Some(dir) = target.parent() {
+            fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+        }
+        fs::copy(src, &target).map_err(|e| format!("{}: {e}", target.display()))?;
+    }
+    Ok(())
 }
 
 /// Loads binary SRAM bytes if present on disk, or returns `Ok(None)` if not found.
@@ -494,5 +510,40 @@ mod tests {
         let (reloaded, warn) = load_library_atomic(&path).unwrap();
         assert!(warn.is_none());
         assert_eq!(reloaded, lib);
+    }
+
+    #[test]
+    fn backup_keeps_the_layout_and_skips_missing_files() {
+        let root = temp_path("backup-files", "x")
+            .parent()
+            .unwrap()
+            .to_path_buf();
+        fs::create_dir_all(root.join("states/rom-1")).unwrap();
+        fs::write(root.join("settings.json"), b"{}").unwrap();
+        fs::write(root.join("states/rom-1/slot_1.zst"), b"state").unwrap();
+
+        let dest = root.join("backups/pack-import-1");
+        let files = [
+            "settings.json",
+            "saves/rom-1.srm",
+            "states/rom-1/slot_1.zst",
+        ]
+        .map(|rel| root.join(rel));
+        backup_files(&root, &files, &dest).unwrap();
+
+        fs::write(root.join("states/rom-1/slot_1.zst"), b"replaced").unwrap();
+        assert_eq!(
+            fs::read(dest.join("states/rom-1/slot_1.zst")).unwrap(),
+            b"state"
+        );
+        assert_eq!(fs::read(dest.join("settings.json")).unwrap(), b"{}");
+        assert!(!dest.join("saves").exists());
+
+        let outside = std::env::temp_dir().join(format!("zaimule-outside-{}", std::process::id()));
+        fs::write(&outside, b"x").unwrap();
+        assert!(backup_files(&root, std::slice::from_ref(&outside), &dest).is_err());
+
+        let _ = fs::remove_file(&outside);
+        let _ = fs::remove_dir_all(&root);
     }
 }

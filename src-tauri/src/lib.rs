@@ -32,9 +32,10 @@ use zaimule_core::overrides::{GlobalSettings, ShaderPreset};
 use zaimule_core::pokemon_trade::{inspect_pokemon_save, PokemonSaveInventory};
 use zaimule_core::rewind::SaveStateSlotInfo;
 use zaimule_core::storage::{
-    load_json_atomic, load_library_atomic, load_sram_bytes, load_state_slot_atomic,
-    save_json_atomic, save_library_atomic, save_rom_binary_atomic, save_sram_with_rotation,
-    save_state_slot_atomic, LoadedJson, PersistedLibrary, SramHexInspection,
+    backup_files, decode_portable_pack, load_json_atomic, load_library_atomic, load_sram_bytes,
+    load_state_slot_atomic, save_json_atomic, save_library_atomic, save_rom_binary_atomic,
+    save_sram_with_rotation, save_state_slot_atomic, LoadedJson, PersistedLibrary,
+    SramHexInspection,
 };
 use zaimule_emu::debugger::DebuggerPayload;
 use zaimule_emu::session::{EmulatorSession, StationBootstrap, ViewportStepResponse};
@@ -304,6 +305,41 @@ fn persist_active_pack_assets(app: &AppHandle, session: &mut EmulatorSession) {
         }
     }
     persist_settings_best_effort(app, session);
+}
+
+/// Importing a pack replaces cheats, macros, key layout, SRAM and save states, so copy the current ones
+/// aside first and tell the player where they are.
+fn import_pack_with_backup(
+    app: &AppHandle,
+    session: &mut EmulatorSession,
+    bytes: &[u8],
+) -> Result<(), String> {
+    let pack = decode_portable_pack(bytes)?;
+    let target = if session.catalog.iter().any(|g| g.id == pack.active_game_id) {
+        pack.active_game_id
+    } else {
+        session.active_game_id.clone()
+    };
+    persist_active_pack_assets(app, session);
+
+    let root = config_root(app)?;
+    let backup = root
+        .join("backups")
+        .join(format!("pack-import-{}", now_unix_ms()));
+    let mut files = vec![settings_path(app)?, sram_path(app, &target)?];
+    for slot in 1..=9u8 {
+        files.push(state_slot_path(app, &target, slot)?);
+    }
+    backup_files(&root, &files, &backup)
+        .map_err(|e| format!("import annulé, sauvegarde préalable impossible : {e}"))?;
+
+    session.import_portable_pack(bytes)?;
+    persist_active_pack_assets(app, session);
+    session.warning = Some(format!(
+        "Pack importé. Vos réglages et sauvegardes précédents sont conservés dans {}",
+        backup.display()
+    ));
+    Ok(())
 }
 
 fn maybe_collect_live_sram(
@@ -1403,9 +1439,8 @@ fn import_portable_pack_archive(
         .session
         .lock()
         .map_err(|_| "verrou session indisponible".to_string())?;
-    let snap = session.import_portable_pack(&bytes)?;
-    persist_active_pack_assets(&app, &mut session);
-    Ok(snap)
+    import_pack_with_backup(&app, &mut session, &bytes)?;
+    Ok(session.bootstrap_snapshot())
 }
 
 #[tauri::command]
@@ -1761,8 +1796,7 @@ fn import_paths_impl(
     // 5. Apply portable packs LAST and persist their SRAM/slots/settings directly to disk
     for p in pack_paths {
         let bytes = fs::read(&p).map_err(|e| format!("{}: {e}", p.display()))?;
-        let _ = session.import_portable_pack(&bytes)?;
-        persist_active_pack_assets(app, &mut session);
+        import_pack_with_backup(app, &mut session, &bytes)?;
     }
 
     persist_library_best_effort(app, &session);
