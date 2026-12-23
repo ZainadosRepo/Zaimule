@@ -25,7 +25,6 @@ jobs:
       - run: node --test "tests/ui/*.test.js"
 
   macos:
-    # The release ships a universal macOS app: build the same bundle here, without signing or publishing.
     # Intel, because the Apple Silicon runners (macos-latest) can stay out of capacity for hours.
     runs-on: macos-26-intel
     # A Keychain prompt would otherwise hang the job for hours.
@@ -36,10 +35,25 @@ jobs:
         with:
           toolchain: stable
           components: clippy
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          cache-on-failure: true
+      - run: cargo clippy --workspace --all-targets --locked -- -D warnings
+      - run: cargo test --workspace --locked --no-fail-fast
+
+  macos-bundle:
+    # The release ships a universal macOS app: build the same bundle here, without signing or publishing.
+    runs-on: macos-26-intel
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master, 2026-12-10
+        with:
+          toolchain: stable
           targets: aarch64-apple-darwin,x86_64-apple-darwin
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-      - run: cargo clippy --workspace --all-targets --locked -- -D warnings
-      - run: cargo test --workspace --locked
+        with:
+          cache-on-failure: true
       - name: Build the universal bundle
         # Updater artifacts need the release signing key, which stays out of CI.
         run: >-
