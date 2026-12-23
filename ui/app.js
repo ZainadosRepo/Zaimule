@@ -1330,11 +1330,34 @@ const EDITORIAL_COVER_PALETTE = {
   }
 };
 
+function captureGridFocus(grid) {
+  const focused = document.activeElement;
+  const card = focused?.closest("#games-grid .game-card");
+  if (!card) return null;
+  return {
+    gameId: card.dataset.gameId,
+    index: [...grid.children].indexOf(card),
+    control: [".game-fav-btn", ".game-remove-btn"].find((sel) => focused.matches(sel))
+  };
+}
+
+function restoreGridFocus(grid, focus) {
+  if (!focus) return;
+  const cards = [...grid.querySelectorAll(".game-card")];
+  const card = cards.find((el) => el.dataset.gameId === focus.gameId);
+  // A removed game hands focus to its neighbour's card, not to that card's own remove button.
+  const target = card
+    ? (focus.control && card.querySelector(focus.control)) || card
+    : cards[Math.min(focus.index, cards.length - 1)];
+  target?.focus({ preventScroll: true });
+}
+
 function renderCatalogGrid() {
   const grid = document.getElementById("games-grid");
   if (!grid) return;
 
   const filtered = getVisibleCatalog();
+  const focus = captureGridFocus(grid);
   grid.innerHTML = "";
 
   if (filtered.length === 0) {
@@ -1513,6 +1536,7 @@ function renderCatalogGrid() {
     });
     grid.appendChild(card);
   }
+  restoreGridFocus(grid, focus);
 }
 
 function renderInspector() {
