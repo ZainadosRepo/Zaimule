@@ -27,6 +27,8 @@ jobs:
   macos:
     # The release ships a universal macOS app: build the same bundle here, without signing or publishing.
     runs-on: macos-latest
+    # A Keychain prompt would otherwise hang the job for hours.
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
       - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master, 2026-12-10
@@ -56,8 +58,10 @@ jobs:
             grep -q ci-relay-key "$settings" || break
             sleep 1
           done
+          sleep 5
           kill -0 "$app"
           kill "$app"
+          grep -q relay.example.org "$settings"
           if grep -q ci-relay-key "$settings"; then
             echo "The relay key is still in settings.json"
             exit 1
