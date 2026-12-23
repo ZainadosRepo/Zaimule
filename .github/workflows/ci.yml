@@ -24,6 +24,47 @@ jobs:
       - run: cargo test --workspace --locked
       - run: node --test "tests/ui/*.test.js"
 
+  macos:
+    # The release ships a universal macOS app: build the same bundle here, without signing or publishing.
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master, 2026-12-10
+        with:
+          toolchain: stable
+          components: clippy
+          targets: aarch64-apple-darwin,x86_64-apple-darwin
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - run: cargo clippy --workspace --all-targets --locked -- -D warnings
+      - run: cargo test --workspace --locked
+      - name: Build the universal bundle
+        # Updater artifacts need the release signing key, which stays out of CI.
+        run: >-
+          npx --yes @tauri-apps/cli@2.13.1 build --debug
+          --target universal-apple-darwin --bundles app,dmg
+          --config '{"bundle":{"createUpdaterArtifacts":false}}'
+          -- --locked
+      - name: Launch the app and check the relay key moves to the Keychain
+        run: |
+          id=fr.zainadosrepo.zaimule
+          settings="$HOME/Library/Application Support/$id/settings.json"
+          mkdir -p "$(dirname "$settings")"
+          echo '{"relayUrl":"wss://relay.example.org/ws","relayAccessKey":"ci-relay-key-0123456789"}' > "$settings"
+          target/universal-apple-darwin/debug/bundle/macos/Zaimule.app/Contents/MacOS/zaimule &
+          app=$!
+          for _ in $(seq 60); do
+            grep -q ci-relay-key "$settings" || break
+            sleep 1
+          done
+          kill -0 "$app"
+          kill "$app"
+          if grep -q ci-relay-key "$settings"; then
+            echo "The relay key is still in settings.json"
+            exit 1
+          fi
+          # No -w: reading the secret from another program would open a Keychain prompt.
+          security find-generic-password -s "$id" -a relay-access-key > /dev/null
+
   relay:
     # Excluded from the workspace and shipped as a Linux container, so it gets its own job.
     runs-on: ubuntu-latest
